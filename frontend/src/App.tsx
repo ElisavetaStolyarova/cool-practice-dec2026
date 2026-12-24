@@ -61,7 +61,14 @@ function App() {
   const [olderLoading, setOlderLoading] = useState(false)
   const [hasOlder, setHasOlder] = useState(false)
   const preserveScroll = useRef(false)
+  const previousScrollHeight = useRef(0)
+  const previousScrollTop = useRef(0)
+  const messageScroller = useRef<HTMLDivElement>(null)
   const messagesEnd = useRef<HTMLDivElement>(null)
+  const activeChatIdRef = useRef<number | null>(null)
+  const activeChatGenerationRef = useRef(0)
+  const pollingWindowMinIdRef = useRef<number | null>(null)
+  const messagesRequestsInFlightRef = useRef(new Set<number>())
   const token = session?.token
   const me = session?.user
 
@@ -70,8 +77,6 @@ function App() {
     setSession(null); setActiveChat(null); setChats([]); setMessages([])
   }, [])
 
-  // The backend invalidates old JWTs when a password changes or a user is deleted.
-  // Any protected request returning 401 should end the stale local session.
   useEffect(() => {
     const handleUnauthorized = () => logout()
     window.addEventListener('messenger:unauthorized', handleUnauthorized)
@@ -92,20 +97,43 @@ function App() {
   }, [token])
 
   const loadMessages = useCallback(async (chat: Chat, reconcile = true) => {
-    if (!token) return
+    if (!token || messagesRequestsInFlightRef.current.has(chat.id)) return
+
+    messagesRequestsInFlightRef.current.add(chat.id)
+    const requestGeneration = activeChatGenerationRef.current
     try {
       const result = await request<Message[]>(`/messages?chat_id=${chat.id}&limit=150`, token)
-      if (!reconcile) setHasOlder(result.length === 150)
+
+      if (activeChatIdRef.current !== chat.id || activeChatGenerationRef.current !== requestGeneration) return
+
+      const ordered = [...result].sort((a, b) => a.id - b.id)
+      const responseMinId = ordered[0]?.id ?? null
+
+      if (!reconcile) {
+        pollingWindowMinIdRef.current = responseMinId
+        setHasOlder(result.length === 150)
+        setMessages(ordered)
+        return
+      }
+
+      if (responseMinId !== null) pollingWindowMinIdRef.current = responseMinId
+      const minId = responseMinId ?? pollingWindowMinIdRef.current
+
       setMessages(current => {
-        if (!reconcile) return result
-        if (result.length === 0) return []
-        const minId = Math.min(...result.map(item => item.id))
-        const oldHistory = current.filter(item => item.id < minId)
-        const byId = new Map<number, Message>()
-        ;[...oldHistory, ...result].forEach(item => byId.set(item.id, item))
-        return [...byId.values()].sort((a, b) => a.id - b.id)
+        if (minId === null) return current
+
+        const olderHistory = current.filter(message => message.id < minId)
+        const freshById = new Map<number, Message>(
+          ordered.map(message => [message.id, message] as const)
+        )
+
+        return [...olderHistory, ...freshById.values()].sort((a, b) => a.id - b.id)
       })
-    } catch (error) { if ((error as Error).message === 'unauthorized') logout() }
+    } catch (error) {
+      if ((error as Error).message === 'unauthorized') logout()
+    } finally {
+      messagesRequestsInFlightRef.current.delete(chat.id)
+    }
   }, [token, logout])
 
   useEffect(() => {
@@ -115,13 +143,23 @@ function App() {
     return () => window.clearInterval(timer)
   }, [token, loadChats, loadUsers])
   useEffect(() => {
+    activeChatGenerationRef.current += 1
+    activeChatIdRef.current = activeChat?.id ?? null
+    pollingWindowMinIdRef.current = null
+
     if (!activeChat || !token) return
+
     void loadMessages(activeChat, false)
     const timer = window.setInterval(() => void loadMessages(activeChat), 4000)
     return () => window.clearInterval(timer)
   }, [activeChat?.id, token, loadMessages])
   useEffect(() => {
-    if (preserveScroll.current) { preserveScroll.current = false; return }
+    if (preserveScroll.current && messageScroller.current) {
+      const element = messageScroller.current
+      element.scrollTop = previousScrollTop.current + element.scrollHeight - previousScrollHeight.current
+      preserveScroll.current = false
+      return
+    }
     messagesEnd.current?.scrollIntoView({ behavior: 'smooth' })
   }, [messages.length, activeChat?.id])
 
@@ -193,8 +231,17 @@ function App() {
     try {
       const result = await request<Message[]>(`/messages?chat_id=${activeChat.id}&limit=150&before=${messages[0].id}`, token)
       if (result.length < 150) setHasOlder(false)
-      if (result.length) preserveScroll.current = true
-      setMessages(current => [...result, ...current])
+      if (result.length) {
+        const scroller = messageScroller.current
+        previousScrollHeight.current = scroller?.scrollHeight || 0
+        previousScrollTop.current = scroller?.scrollTop || 0
+        preserveScroll.current = true
+        setMessages(current => {
+          const byId = new Map<number, Message>()
+          ;[...result, ...current].forEach(message => byId.set(message.id, message))
+          return [...byId.values()].sort((a, b) => a.id - b.id)
+        })
+      }
     } catch (error) { setNotice((error as Error).message) } finally { setOlderLoading(false) }
   }
 
@@ -296,7 +343,7 @@ function App() {
   const filteredUsers = users.filter(user => user.id !== me?.id && user.username.toLowerCase().includes(search.toLowerCase()))
   const chatName = (chat: Chat) => chat.type === 'private' ? chat.members.find(member => member.id !== me?.id)?.username || 'Личный чат' : chat.title || 'Группа'
 
-  if (!session) return <main className="auth-page"><div className="auth-glow glow-one"/><div className="auth-glow glow-two"/><section className="auth-card"><div className="brand brand-auth brand-auth-word">MESSENGER</div><p className="eyebrow">ВАШЕ ПРОСТРАНСТВО ДЛЯ ОБЩЕНИЯ</p><h1>{authMode === 'login' ? 'С возвращением' : 'Создать аккаунт'}</h1><p className="auth-subtitle">{authMode === 'login' ? 'Продолжайте разговор там, где остановились.' : 'Присоединяйтесь к своим людям.'}</p><form onSubmit={handleAuth} className="auth-form"><label>Имя пользователя<input required minLength={3} maxLength={32} autoComplete="username" value={authForm.username} onChange={e => setAuthForm({ ...authForm, username: e.target.value })} placeholder="например, alex"/></label>{authMode === 'register' && <label>Email<input required type="email" maxLength={254} value={authForm.email} onChange={e => setAuthForm({ ...authForm, email: e.target.value })} placeholder="you@example.com"/></label>}<label>Пароль<input required type="password" maxLength={72} autoComplete={authMode === 'login' ? 'current-password' : 'new-password'} value={authForm.password} onChange={e => setAuthForm({ ...authForm, password: e.target.value })} placeholder="8–72 байта"/></label>{authError && <p className="form-error">{authError}</p>}<button className="primary-button" disabled={busy}>{busy ? 'Подождите…' : authMode === 'login' ? 'Войти' : 'Создать аккаунт'} <span>↗</span></button></form><p className="auth-switch">{authMode === 'login' ? 'Впервые здесь?' : 'Уже есть аккаунт?'} <button onClick={() => { setAuthMode(authMode === 'login' ? 'register' : 'login'); setAuthError('') }}>{authMode === 'login' ? 'Создать аккаунт' : 'Войти'}</button></p></section><div className="auth-caption">MESSENGER</div></main>
+  if (!session) return <main className="auth-page"><div className="auth-glow glow-one"/><div className="auth-glow glow-two"/><section className="auth-card"><div className="brand brand-auth brand-auth-word">MESSENGER</div><p className="eyebrow">ВАШЕ ПРОСТРАНСТВО ДЛЯ ОБЩЕНИЯ</p><h1>{authMode === 'login' ? 'С возвращением' : 'Создать аккаунт'}</h1><p className="auth-subtitle">{authMode === 'login' ? 'Продолжайте разговор там, где остановились.' : 'Присоединяйтесь к своим людям.'}</p><form onSubmit={handleAuth} className="auth-form"><label>Имя пользователя<input required minLength={3} maxLength={32} autoComplete="username" value={authForm.username} onChange={e => setAuthForm({ ...authForm, username: e.target.value })}/></label>{authMode === 'register' && <label>Email<input required type="email" maxLength={254} value={authForm.email} onChange={e => setAuthForm({ ...authForm, email: e.target.value })} /></label>}<label>Пароль<input required type="password" maxLength={72} autoComplete={authMode === 'login' ? 'current-password' : 'new-password'} value={authForm.password} onChange={e => setAuthForm({ ...authForm, password: e.target.value })}/></label>{authError && <p className="form-error">{authError}</p>}<button className="primary-button" disabled={busy}>{busy ? 'Подождите…' : authMode === 'login' ? 'Войти' : 'Создать аккаунт'} <span>↗</span></button></form><p className="auth-switch">{authMode === 'login' ? 'Впервые здесь?' : 'Уже есть аккаунт?'} <button onClick={() => { setAuthMode(authMode === 'login' ? 'register' : 'login'); setAuthError('') }}>{authMode === 'login' ? 'Создать аккаунт' : 'Войти'}</button></p></section><div className="auth-caption">MESSENGER</div></main>
 
   return <main className="app-shell">
     <aside className="rail">
@@ -338,7 +385,7 @@ function App() {
       </div>
       <div className="sidebar-bottom"><div className="workspace-card"><span className="workspace-icon">M</span><div><b>Рабочее пространство</b><small>{me?.username || 'Ваш аккаунт'}</small></div></div></div>
     </aside>
-    <section className="conversation">{activeChat ? <><header className="conversation-header"><div className="header-person"><Avatar name={chatName(activeChat)}/><div><h2>{chatName(activeChat)}</h2><p>{activeChat.type === 'group' ? `${activeChat.members.length} участников` : 'Личный диалог'}</p></div></div><div className="header-actions"><button className="icon-button" title="Информация" onClick={() => setShowDetails(!showDetails)}>ⓘ</button>{activeChat.type === 'group' && <button className="icon-button" title="Добавить участника" onClick={() => { setUsersMode('add-member'); setShowUsers(true) }}>＋</button>}</div></header><div className="message-area"><div className="message-date"><span>НАЧАЛО ПЕРЕПИСКИ</span></div>{hasOlder && <button className="load-older" onClick={() => void loadOlder()} disabled={olderLoading}>{olderLoading ? 'Загружаем…' : '↑ Загрузить предыдущие сообщения'}</button>}{messages.map(message => { const mine = message.user_id === me?.id; const author = activeChat.members.find(member => member.id === message.user_id)?.username || 'Пользователь'; return <div key={message.id} className={`message-row ${mine ? 'mine' : ''}`}>{!mine && <Avatar name={author} small/>}<div className="message-content">{!mine && <span className="message-author">{author}</span>}{editing === message.id ? <div className="edit-box"><textarea value={editText} onChange={e => setEditText(e.target.value)}/><div><button onClick={() => setEditing(null)}>Отмена</button><button onClick={() => void updateMessage(message.id, editText)}>Сохранить</button></div></div> : <div className="bubble"><p>{message.text}</p><span className="message-time">{time(message.sent_at)} {message.edited_at && <i>изменено</i>}</span></div>}{(mine || me?.privileges === 1) && <div className="message-tools">{(mine || me?.privileges === 1) && <button onClick={() => { setEditing(message.id); setEditText(message.text) }}>Изменить</button>}<button onClick={() => void deleteMessage(message.id)}>Удалить</button></div>}</div></div> })}<div ref={messagesEnd}/>{messages.length === 0 && <div className="empty-conversation"><div className="empty-icon">✦</div><h3>Здесь начинается история</h3><p>Отправьте первое сообщение, чтобы начать разговор.</p></div>}</div><form className="composer" onSubmit={sendMessage}><input value={draft} maxLength={4000} onChange={e => setDraft(e.target.value)} placeholder={`Написать ${chatName(activeChat)}…`}/><span className="composer-hint">Enter ↵</span><button className="send-button" disabled={!draft.trim()} title="Отправить">➤</button></form></> : <div className="welcome-state"><div className="welcome-orbit"><span>✦</span><i/><b/></div><p className="eyebrow">ВАШЕ ПРОСТРАНСТВО</p><h1>Все важные<br/><em>разговоры</em> — здесь.</h1><p>Выберите диалог или найдите человека,<br/>с которым хочется пообщаться.</p><button className="primary-button" onClick={() => setShowUsers(true)}>Найти собеседника <span>↗</span></button></div>}</section>
+    <section className="conversation">{activeChat ? <><header className="conversation-header"><div className="header-person"><Avatar name={chatName(activeChat)}/><div><h2>{chatName(activeChat)}</h2><p>{activeChat.type === 'group' ? `${activeChat.members.length} участников` : 'Личный диалог'}</p></div></div><div className="header-actions"><button className="icon-button" title="Информация" onClick={() => setShowDetails(!showDetails)}>ⓘ</button>{activeChat.type === 'group' && <button className="icon-button" title="Добавить участника" onClick={() => { setUsersMode('add-member'); setShowUsers(true) }}>＋</button>}</div></header><div className="message-area" ref={messageScroller} onScroll={event => { if (event.currentTarget.scrollTop < 48 && hasOlder && !olderLoading) void loadOlder() }}><div className="message-date"><span>НАЧАЛО ПЕРЕПИСКИ</span></div>{olderLoading && <div className="history-loading">Загружаем предыдущие сообщения…</div>}{messages.map(message => { const mine = message.user_id === me?.id; const author = activeChat.members.find(member => member.id === message.user_id)?.username || 'Пользователь'; return <div key={message.id} className={`message-row ${mine ? 'mine' : ''}`}>{!mine && <Avatar name={author} small/>}<div className="message-content">{!mine && <span className="message-author">{author}</span>}{editing === message.id ? <div className="edit-box"><textarea value={editText} onChange={e => setEditText(e.target.value)}/><div><button onClick={() => setEditing(null)}>Отмена</button><button onClick={() => void updateMessage(message.id, editText)}>Сохранить</button></div></div> : <div className="bubble"><p>{message.text}</p><span className="message-time">{time(message.sent_at)} {message.edited_at && <i>изменено</i>}</span></div>}{(mine || me?.privileges === 1) && <div className="message-tools">{(mine || me?.privileges === 1) && <button onClick={() => { setEditing(message.id); setEditText(message.text) }}>Изменить</button>}<button onClick={() => void deleteMessage(message.id)}>Удалить</button></div>}</div></div> })}<div ref={messagesEnd}/>{messages.length === 0 && <div className="empty-conversation"><div className="empty-icon">✦</div><h3>Здесь начинается история</h3><p>Отправьте первое сообщение, чтобы начать разговор.</p></div>}</div><form className="composer" onSubmit={sendMessage}><input value={draft} maxLength={4000} onChange={e => setDraft(e.target.value)} placeholder={`Написать ${chatName(activeChat)}…`}/><span className="composer-hint">Enter ↵</span><button className="send-button" disabled={!draft.trim()} title="Отправить">➤</button></form></> : <div className="welcome-state"><div className="welcome-orbit"><span>✦</span><i/><b/></div><p className="eyebrow">ВАШЕ ПРОСТРАНСТВО</p><h1>Все важные<br/><em>разговоры</em> — здесь.</h1><p>Выберите диалог или найдите человека,<br/>с которым хочется пообщаться.</p><button className="primary-button" onClick={() => setShowUsers(true)}>Найти собеседника <span>↗</span></button></div>}</section>
     {showDetails && activeChat && <aside className="details-panel"><div className="details-header"><span>ИНФОРМАЦИЯ</span><button className="icon-button" onClick={() => setShowDetails(false)}>×</button></div><div className="details-profile"><Avatar name={chatName(activeChat)}/><h3>{chatName(activeChat)}</h3><p>{activeChat.type === 'group' ? 'Групповой чат' : 'Личный чат'}</p></div><div className="details-section"><div className="details-section-title">УЧАСТНИКИ <span>{activeChat.members.length}</span></div>{activeChat.members.map(member => <div className="member-row" key={member.id}><Avatar name={member.username} small/><span>{member.username}{member.id === me?.id ? ' (вы)' : ''}</span>{member.id === activeChat.owner_id && <small>владелец</small>}{activeChat.type === 'group' && member.id !== activeChat.owner_id && (member.id === me?.id || activeChat.owner_id === me?.id || me?.privileges === 1) && <button className="member-remove" title={member.id === me?.id ? 'Выйти' : 'Убрать участника'} onClick={() => void removeMember(member)}>×</button>}</div>)}</div><div className="details-section"><div className="details-section-title">О ЧАТЕ</div><div className="info-line"><span>Тип</span><b>{activeChat.type === 'group' ? 'Группа' : 'Личный чат'}</b></div><div className="info-line"><span>Сообщений</span><b>{messages.length}</b></div><div className="info-line"><span>Создан</span><b>{new Date(activeChat.created_at).toLocaleDateString('ru-RU')}</b></div></div>{activeChat.type === 'private' && <div className="details-section"><button className="text-action danger" onClick={() => me && void removeMember(me)}>Завершить диалог</button></div>}{activeChat.type === 'group' && <div className="details-section"><button className="text-action" onClick={() => { setUsersMode('add-member'); setShowUsers(true) }}>＋ Добавить участника</button>{(activeChat.owner_id === me?.id || me?.privileges === 1) && <><button className="text-action" onClick={() => void renameChat()}>✎ Переименовать группу</button><button className="text-action danger" onClick={() => void deleteChat()}>Удалить группу</button></>}</div>}</aside>}
     {showUsers && <div className="modal-backdrop" onClick={() => setShowUsers(false)}><section className="modal" onClick={e => e.stopPropagation()}><div className="modal-head"><div><span className="eyebrow">ВАШ КРУГ</span><h2>{usersMode === 'add-member' ? 'Добавить участника' : 'Найти людей'}</h2></div><button className="icon-button" onClick={() => setShowUsers(false)}>×</button></div><div className="search-box modal-search"><span>⌕</span><input autoFocus value={search} onChange={e => setSearch(e.target.value)} placeholder="Поиск по имени пользователя"/></div><div className="user-results">{filteredUsers.map(user => <button key={user.id} className="user-result" onClick={() => void openPrivate(user)}><Avatar name={user.username}/><span><b>{user.username}</b><small>{user.privileges === 1 ? 'Администратор' : 'В Messenger'}</small></span><span className="result-arrow">↗</span></button>)}{filteredUsers.length === 0 && <p className="empty-list">Пользователи не найдены.</p>}</div>{usersMode === 'new-chat' && <button className="secondary-button" onClick={() => { setShowUsers(false); setNewGroup(true) }}>＋ Создать групповой чат</button>}</section></div>}
     {newGroup && <div className="modal-backdrop" onClick={() => setNewGroup(false)}><section className="modal" onClick={e => e.stopPropagation()}><div className="modal-head"><div><span className="eyebrow">НОВОЕ ПРОСТРАНСТВО</span><h2>Создать группу</h2></div><button className="icon-button" onClick={() => setNewGroup(false)}>×</button></div><form onSubmit={createGroup}><label className="modal-label">Название группы<input required maxLength={64} value={groupTitle} onChange={e => setGroupTitle(e.target.value)} placeholder="Например, Команда проекта"/></label><p className="modal-label">Добавить участников</p><div className="user-results selection-list">{users.filter(user => user.id !== me?.id).map(user => <label className="user-result" key={user.id}><Avatar name={user.username}/><span><b>{user.username}</b><small>Пользователь</small></span><input type="checkbox" checked={selectedUsers.includes(user.id)} onChange={e => setSelectedUsers(current => e.target.checked ? [...current, user.id] : current.filter(id => id !== user.id))}/></label>)}</div><button className="primary-button" disabled={!groupTitle.trim() || selectedUsers.length === 0}>Создать группу <span>↗</span></button></form></section></div>}
